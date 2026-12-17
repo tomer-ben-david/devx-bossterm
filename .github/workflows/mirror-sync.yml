@@ -84,7 +84,7 @@ jobs:
           git ls-remote --heads --tags "https://github.com/${GITHUB_REPOSITORY}.git" | grep -v '\^{}' \
             | awk '$2 != "refs/heads/mirror-sync" && $2 !~ /^refs\/(heads|tags)\/backup\//' | sort -k2 > fork.txt
           if diff -u fork.txt up.txt; then
-            echo "Mirror matches upstream: $(grep -c ' refs/heads/' up.txt) branches, $(grep -c ' refs/tags/' up.txt) tags."
+            echo "Mirror matches upstream: $(grep -c 'refs/heads/' up.txt) branches, $(grep -c 'refs/tags/' up.txt) tags."
             grep 'refs/tags/v1.2.184$' fork.txt || true
           else
             echo "::error::Mirror differs from upstream"
