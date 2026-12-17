@@ -1,0 +1,92 @@
+name: Mirror upstream BossTerm
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'  # Mondays 04:17 UTC (06:17 Israel in winter)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror upstream branches and tags into this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: https://github.com/kshivang/BossTerm.git
+        run: |
+          set -euo pipefail
+          TARGET="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git init -q --bare mirror && cd mirror
+          git fetch -q "$UPSTREAM" '+refs/heads/*:refs/up/heads/*' '+refs/tags/*:refs/up/tags/*'
+          git fetch -q "$TARGET" '+refs/heads/*:refs/fork/heads/*' '+refs/tags/*:refs/fork/tags/*'
+
+          # Refs the fork has but upstream no longer has. mirror-sync and backup/* are never deleted.
+          : > ../delete.txt
+          git for-each-ref --format='%(refname)' refs/fork/heads | while read -r ref; do
+            name="${ref#refs/fork/heads/}"
+            case "$name" in mirror-sync|backup/*) continue ;; esac
+            git rev-parse -q --verify "refs/up/heads/$name" >/dev/null || echo ":refs/heads/$name" >> ../delete.txt
+          done
+          git for-each-ref --format='%(refname)' refs/fork/tags | while read -r ref; do
+            name="${ref#refs/fork/tags/}"
+            case "$name" in backup/*) continue ;; esac
+            git rev-parse -q --verify "refs/up/tags/$name" >/dev/null || echo ":refs/tags/$name" >> ../delete.txt
+          done
+          mapfile -t dels < ../delete.txt
+          echo "Stale refs to delete: ${#dels[@]}"; printf '%s\n' "${dels[@]}"
+
+          if git push --force --atomic "$TARGET" '+refs/up/heads/*:refs/heads/*' '+refs/up/tags/*:refs/tags/*' "${dels[@]}" > ../push.log 2>&1; then
+            cat ../push.log
+            exit 0
+          fi
+          cat ../push.log
+          if ! grep -q 'without .workflows. permission' ../push.log; then exit 1; fi
+
+          echo "::warning::Upstream changed workflow files, which GITHUB_TOKEN cannot push. Mirroring every other ref; refs with changed workflow files stay as they are and the run fails so it is noticed."
+          skipped=0
+          # $1 = namespace (heads|tags), $2 = upstream ref, $3 = target ref name
+          sync_one() {
+            local ns="$1" src="$2" dst="$3" name cur
+            name="${dst#refs/$ns/}"
+            cur=$(git rev-parse -q --verify "refs/fork/$ns/$name" || true)
+            [ "$cur" = "$(git rev-parse "$src")" ] && return 0
+            if git push -q --force "$TARGET" "+$src:$dst" 2>../one.log; then
+              echo "updated $dst"
+            else
+              cat ../one.log
+              echo "::warning::Could not mirror $dst"
+              skipped=$((skipped+1))
+            fi
+          }
+          for ref in $(git for-each-ref --format='%(refname)' refs/up/heads); do
+            sync_one heads "$ref" "refs/heads/${ref#refs/up/heads/}"
+          done
+          for ref in $(git for-each-ref --format='%(refname)' refs/up/tags); do
+            sync_one tags "$ref" "refs/tags/${ref#refs/up/tags/}"
+          done
+          for d in "${dels[@]}"; do [ -n "$d" ] && { git push -q "$TARGET" "$d" || echo "::warning::Could not delete ${d#:}"; }; done
+          if [ "$skipped" -gt 0 ]; then
+            echo "::error::$skipped refs were not mirrored because upstream changed .github/workflows. Pushing those needs a token with workflow write rights."
+            exit 1
+          fi
+
+      - name: Verify mirror matches upstream
+        run: |
+          set -euo pipefail
+          git ls-remote --heads --tags https://github.com/kshivang/BossTerm.git | grep -v '\^{}' | sort -k2 > up.txt
+          git ls-remote --heads --tags "https://github.com/${GITHUB_REPOSITORY}.git" | grep -v '\^{}' \
+            | awk '$2 != "refs/heads/mirror-sync" && $2 !~ /^refs\/(heads|tags)\/backup\//' | sort -k2 > fork.txt
+          if diff -u fork.txt up.txt; then
+            echo "Mirror matches upstream: $(grep -c ' refs/heads/' up.txt) branches, $(grep -c ' refs/tags/' up.txt) tags."
+            grep 'refs/tags/v1.2.184$' fork.txt || true
+          else
+            echo "::error::Mirror differs from upstream"
+            exit 1
+          fi
